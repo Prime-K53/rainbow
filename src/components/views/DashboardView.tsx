@@ -1,0 +1,1042 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { useAccounting } from '../../context/AccountingContext';
+import { useAuth } from '../../context/AuthContext';
+import { ACCOUNTING_UPDATED_EVENT } from '../../services/accountingApi';
+import { ApiBankTransaction, commercialApi } from '../../services/commercialApi';
+import { financeControlsApi } from '../../services/financeControlsApi';
+import type { DashboardAlerts } from '../../services/financeControlsApi';
+import { ExpenseBreakdownDonut } from '../charts/FinancialCharts';
+import { SalesOverviewChart } from '../charts/SalesOverviewChart';
+import { Button, EmptyState, InlineAlert, MetricTile, PageHeader, PageShell, StatCard } from '../common/ui';
+import { formatCurrency, getCurrencySymbol } from '../../utils/currency';
+import { useResponsiveHeader } from '../../hooks/useResponsiveHeader';
+import { useNavigationBadges } from '../../hooks/useNavigationBadges';
+import {
+  TrendingUp,
+  Scale,
+  FileText,
+  Receipt,
+  ArrowUpRight,
+  ArrowDownRight,
+  CheckCircle2,
+  ChevronRight,
+  Landmark,
+  BarChart3,
+  PieChart,
+  AlertTriangle,
+  RefreshCw,
+  History,
+  Calendar,
+  Calculator,
+  Factory,
+  FileCheck2,
+  Printer,
+} from 'lucide-react';
+
+/** Compact mobile KPI money: K222.5k / K1.2M style (exact value stays in reports). */
+function formatCompactMoney(value: number, symbol: string): string {
+  const sign = value < 0 ? '-' : '';
+  const abs = Math.abs(value);
+  const trim = (s: string) => s.replace(/\.0$/, '');
+  if (abs >= 1_000_000) return `${sign}${symbol}${trim((abs / 1_000_000).toFixed(1))}M`;
+  if (abs >= 1_000) return `${sign}${symbol}${trim((abs / 1_000).toFixed(1))}k`;
+  return `${sign}${symbol}${Math.round(abs)}`;
+}
+
+export const DashboardView: React.FC = () => {
+  const {
+    companyProfile,
+    setCurrentView,
+    setIsNewInvoiceOpen,
+    setIsEnterBillOpen,
+    activeFinancialYear,
+    activeFinancialYearId,
+    financialYears,
+    setActiveFinancialYearId,
+    openSettingsDestination,
+  } = useAccounting();
+  const { activeCompany, hasPermission, user } = useAuth();
+  const currency = getCurrencySymbol(companyProfile.currency);
+  const canReadReports = hasPermission('reports:read');
+  const canCreateInvoice = hasPermission('invoices:write');
+  const canEnterBill = hasPermission('bills:write');
+  const greetingName = (user?.displayName?.trim().split(/\s+/)[0] || user?.username || 'Team').trim();
+
+  // Live clock so the greeting/date never go stale across hour boundaries.
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(new Date()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const [overview, setOverview] = useState<any | null>(null);
+  // Badge counts for the mobile alert banner; refetched whenever the
+  // dashboard reloads (lastUpdated changes on every load).
+  const [lastUpdatedTick, setLastUpdatedTick] = useState<string | undefined>(undefined);
+  const navBadges = useNavigationBadges(lastUpdatedTick);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [recentBankTxns, setRecentBankTxns] = useState<ApiBankTransaction[]>([]);
+  const [alerts, setAlerts] = useState<DashboardAlerts | null>(null);
+  const [alertsError, setAlertsError] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const { isPhone } = useResponsiveHeader();
+
+  const fyStartDate =
+    activeFinancialYearId === 'all'
+      ? '2000-01-01'
+      : activeFinancialYear?.startDate;
+  const fyEndDate =
+    activeFinancialYearId === 'all'
+      ? '2099-12-31'
+      : activeFinancialYear?.endDate;
+
+  const loadDashboard = useCallback(async () => {
+    setLoading(true);
+    setAlertsError(null);
+    try {
+      const ovPromise =
+        fyStartDate && fyEndDate
+          ? commercialApi.getAnalyticsOverview({ startDate: fyStartDate, endDate: fyEndDate })
+          : commercialApi.getAnalyticsOverview();
+      const [ov, txns, alertFeed] = await Promise.all([
+        ovPromise.catch(err => { setOverviewError(err?.message || 'Dashboard data unavailable'); return null; }),
+        commercialApi.listBankTransactions({ status: 'posted' }).catch(() => []),
+        canReadReports
+          ? financeControlsApi.dashboardAlerts().catch(err => {
+              setAlertsError(err?.message || 'Operational alerts unavailable');
+              return null;
+            })
+          : Promise.resolve(null),
+      ]);
+      if (ov) { setOverview(ov); setOverviewError(null); }
+      // One clock format everywhere on this page (matches the status bar).
+      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      setLastUpdatedTick(new Date().toISOString());
+      const filteredTxns = activeFinancialYear
+        ? txns.filter(
+            (t: ApiBankTransaction) =>
+              t.date >= activeFinancialYear.startDate && t.date <= activeFinancialYear.endDate
+          )
+        : txns;
+      setRecentBankTxns(filteredTxns.slice(0, 6));
+      setAlerts(alertFeed);
+    } finally {
+      setLoading(false);
+    }
+  }, [activeCompany?.id, canReadReports, fyStartDate, fyEndDate, activeFinancialYear]);
+
+  useEffect(() => {
+    loadDashboard();
+  }, [loadDashboard]);
+
+  useEffect(() => {
+    const onUpdated = () => loadDashboard();
+    window.addEventListener(ACCOUNTING_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(ACCOUNTING_UPDATED_EVENT, onUpdated);
+  }, [loadDashboard]);
+
+  const kpis = overview?.kpis || {
+    ytdRevenue: 0,
+    ytdCogs: 0,
+    ytdExpenses: 0,
+    ytdNetIncome: 0,
+    netProfitMarginPct: 0,
+    totalBankCash: 0,
+    creditCardDebt: 0,
+    netLiquidCash: 0,
+    totalArOutstanding: 0,
+    totalApOutstanding: 0,
+  };
+
+  const totalIncome = Number(kpis.ytdRevenue || 0);
+  const totalCogs = Number(kpis.ytdCogs || 0);
+  const totalExpenses = Number(kpis.ytdExpenses || 0);
+  const grossProfit = totalIncome - totalCogs;
+  const netIncome = Number(kpis.ytdNetIncome || 0);
+  const netMargin = Number(kpis.netProfitMarginPct || 0);
+  const totalCash = Number(kpis.totalBankCash || 0);
+  const totalAr = Number(kpis.totalArOutstanding || 0);
+  const totalAp = Number(kpis.totalApOutstanding || 0);
+
+  const expenseSlices = [
+    {
+      label: 'Cost of Goods Sold',
+      amount: Math.max(0, totalCogs),
+      color: '#146b60',
+      strokeClass: 'stroke-brand-600',
+      dotClass: 'bg-brand-600',
+    },
+    {
+      label: 'Operating Expenses',
+      amount: Math.max(0, totalExpenses),
+      color: '#d99a3f',
+      strokeClass: 'stroke-amber-500',
+      dotClass: 'bg-amber-500',
+    },
+    {
+      label: 'Credit Card & Short-Term Debt',
+      amount: Math.max(0, Number(kpis.creditCardDebt || 0)),
+      color: '#b5493f',
+      strokeClass: 'stroke-rose-600',
+      dotClass: 'bg-rose-600',
+    },
+  ].filter(s => s.amount > 0);
+
+  const topDebtors: Array<{ customerId: number; name: string; balance: number }> = overview?.topDebtors || [];
+  const topCreditors: Array<{ vendorId: number; name: string; balance: number }> = overview?.topCreditors || [];
+
+  // GL monthly trend from the same overview payload as the KPIs, so the
+  // chart reconciles exactly: revenue = YTD revenue, expenses = COGS + OpEx.
+  const glTrends = (overview?.monthlyTrend || []).map((m: { month: string; revenue: number; expenses: number }) => ({
+    period: m.month.length === 7 ? `${m.month}-01` : m.month,
+    revenue: String(m.revenue),
+    cost: String(m.expenses),
+    margin: String(Number(m.revenue) - Number(m.expenses)),
+    invoiceCount: 0,
+  }));
+
+  const creditCardDebt = Number(kpis.creditCardDebt || 0);
+  // A margin beyond ±100% (tiny revenue vs huge expenses) is not meaningful
+  // as a percentage — show "n/m" and explain via the anomaly banner instead.
+  const marginMeaningful = totalIncome > 0 && Math.abs(netMargin) <= 100;
+  const opexMultiple = totalIncome > 0 ? totalExpenses / totalIncome : null;
+  const showExpenseAnomaly =
+    overview !== null &&
+    ((opexMultiple !== null && opexMultiple > 2 && totalExpenses > 0) || (totalIncome <= 0 && totalExpenses > 0));
+  const apMultiple = totalIncome > 0 ? totalAp / totalIncome : null;
+  const showApAnomaly = overview !== null && apMultiple !== null && apMultiple > 10 && totalAp > 0;
+
+  const pipeline = overview?.pipeline as { quoted: number; inProduction: number; delivered: number } | undefined;
+
+  // --- Mobile (<600px) dashboard design -------------------------------------
+  const grossMarginPct = totalIncome > 0 ? (grossProfit / totalIncome) * 100 : null;
+  const pctOfRevenue = (v: number) => (totalIncome > 0 ? (v / totalIncome) * 100 : 0);
+  const pctHint = (v: number) => {
+    const pct = pctOfRevenue(v);
+    if (pct > 100) return '>100% of revenue';
+    return `${pct.toFixed(1)}% of revenue`;
+  };
+  const overdueCount = navBadges.overdueInvoices ?? 0;
+  const lowStockCount = navBadges.lowStock ?? 0;
+  const alertBannerParts: string[] = [];
+  if (overdueCount > 0) alertBannerParts.push(`${overdueCount} overdue invoice${overdueCount === 1 ? '' : 's'}`);
+  if (lowStockCount > 0) alertBannerParts.push(`${lowStockCount} low-stock item${lowStockCount === 1 ? '' : 's'}`);
+  const alertBannerText =
+    alertBannerParts.join(' · ') ||
+    (alerts?.alerts.slice(0, 2).map(a => a.title).join(' · ') ?? '');
+
+
+  // Mobile KPI cards mirror the Examination Printing MetricTile design:
+  // horizontal tile with tone left bar, icon tile, label/value/hint column,
+  // and the progress bar as a secondary row underneath.
+  const mobileKpiCard = (
+    label: string,
+    value: number,
+    barPct: number,
+    hint: string,
+    tone: React.ComponentProps<typeof MetricTile>['tone'],
+    icon: React.ReactNode
+  ) => (
+    <button
+      type="button"
+      onClick={canReadReports ? () => setCurrentView('reports') : undefined}
+      className="block w-full text-left"
+      aria-label={`${label}: ${formatCurrency(value, currency)}`}
+    >
+      <MetricTile
+        label={label}
+        value={formatCompactMoney(value, currency)}
+        hint={hint}
+        icon={icon}
+        tone={tone}
+        compact
+        progressPct={barPct}
+      />
+    </button>
+  );
+
+
+  const mobileDashboard = (
+    <>
+      {/* Simple Revenue & Cost Trend chart (same GL series as desktop) */}
+      <SalesOverviewChart
+        compact
+        title={
+          activeFinancialYear
+            ? `Revenue & Cost Trend (${activeFinancialYear.code})`
+            : 'Revenue & Cost Trend'
+        }
+        subtitle="GL revenue vs COGS + operating expenses"
+        reportLabel="Open P&L Report →"
+        currency={currency}
+        startDate={fyStartDate}
+        endDate={fyEndDate}
+        fixedTrends={overview ? glTrends : overviewError ? [] : undefined}
+        fixedLoading={!overview && !overviewError}
+        onOpenReport={() => setCurrentView('reports')}
+      />
+
+      {/* Alert banner (overdue invoices / low stock, else top alert titles) */}
+      {alertBannerText && (
+        <button
+          type="button"
+          onClick={() => setCurrentView('finance-controls')}
+          className="flex w-full items-center gap-2.5 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3.5 text-left dark:border-amber-500/30 dark:bg-amber-500/15"
+          aria-label={`Operational alerts: ${alertBannerText}`}
+        >
+          <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+          <span className="min-w-0 text-[13px] font-semibold text-amber-900 dark:text-amber-100">
+            {alertBannerText}
+          </span>
+          <ChevronRight className="ml-auto h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" aria-hidden="true" />
+        </button>
+      )}
+
+      {/* Compact 2x2 KPI cards (Examination MetricTile design) */}
+      <div className="grid grid-cols-1 gap-3 min-[360px]:grid-cols-2">
+        {mobileKpiCard('Revenue', totalIncome, 100, 'Posted revenue', 'emerald', <TrendingUp className="h-4 w-4" />)}
+        {mobileKpiCard(
+          'Gross Profit',
+          grossProfit,
+          grossMarginPct ?? 0,
+          grossMarginPct !== null && Math.abs(grossMarginPct) <= 100 ? `${grossMarginPct.toFixed(1)}% of revenue` : 'of revenue',
+          'blue',
+          <Scale className="h-4 w-4" />
+        )}
+        {mobileKpiCard(
+          'Cost of Goods',
+          totalCogs,
+          pctOfRevenue(totalCogs),
+          pctOfRevenue(totalCogs) > 100 ? '>100% · BOM & materials' : `${pctOfRevenue(totalCogs).toFixed(1)}% · BOM & materials`,
+          'amber',
+          <Receipt className="h-4 w-4" />
+        )}
+        {mobileKpiCard('Operating Exp.', totalExpenses, pctOfRevenue(totalExpenses), pctHint(totalExpenses), 'neutral', <Calculator className="h-4 w-4" />)}
+      </div>
+
+    </>
+  );
+
+  return (
+    <PageShell>
+      {/* View Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0">
+          {isPhone ? (
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h1 className="text-[19px] font-bold tracking-tight text-slate-900 dark:text-white">
+                  {`Good ${now.getHours() < 12 ? 'morning' : now.getHours() < 17 ? 'afternoon' : 'evening'}, ${greetingName}`}
+                </h1>
+                <p className="mt-0.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {now.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} ·{' '}
+                  {now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                </p>
+              </div>
+              {overview && (
+                <span
+                  className={`mt-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                    overview.ledgerBalanced === false
+                      ? 'bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300'
+                      : 'bg-brand-50 text-brand-700 dark:bg-brand-500/15 dark:text-brand-300'
+                  }`}
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {overview.ledgerBalanced === false ? 'Ledger differs' : 'Ledger balanced'}
+                </span>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-2">
+                <BarChart3 className="h-4 w-4 text-brand-600 dark:text-brand-400" aria-hidden="true" />
+                <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+                  {`Good ${now.getHours() < 12 ? 'morning' : now.getHours() < 17 ? 'afternoon' : 'evening'}, ${greetingName}`}
+                </h1>
+              </div>
+              <p className="text-2xs font-medium text-slate-500 dark:text-slate-400">
+                {now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ·{' '}
+                {now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}
+              </p>
+              <p className="text-body text-slate-600 dark:text-slate-400">
+                Live operational exceptions, cash position and printing contract pipeline.
+              </p>
+            </>
+          )}
+        </div>
+        <div className="hidden w-full flex-wrap items-center gap-2 min-[600px]:flex min-[600px]:w-auto">
+          {lastUpdated && (
+            <span className="hidden sm:inline text-2xs font-medium text-slate-600 dark:text-slate-400 font-mono tabular-nums">
+              Updated {lastUpdated}
+            </span>
+          )}
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={loadDashboard}
+            disabled={loading}
+            aria-label="Refresh dashboard"
+            title="Refresh dashboard"
+            className="flex-1 min-[600px]:flex-initial"
+            icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} aria-hidden="true" />}
+          >
+            Refresh
+          </Button>
+          {canEnterBill && (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="flex-1 min-[600px]:flex-initial"
+              icon={<Receipt className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => setIsEnterBillOpen(true)}
+            >
+              Enter Bill
+            </Button>
+          )}
+          {canCreateInvoice && (
+            <Button
+              variant="primary"
+              size="sm"
+              className="flex-1 min-[600px]:flex-initial"
+              icon={<FileText className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => setIsNewInvoiceOpen(true)}
+            >
+              Create Invoice
+            </Button>
+          )}
+          {canReadReports && (
+            <Button variant="ghost" size="sm" className="w-full min-[600px]:w-auto" onClick={() => setCurrentView('reports')}>
+              View Detailed Reports
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Active Financial Year Context Banner */}
+      {activeFinancialYear && !activeFinancialYear.isCurrent && (
+        <InlineAlert
+          tone="warning"
+          action={
+            <div className="flex flex-wrap items-center gap-1.5">
+              {financialYears.find(fy => fy.isCurrent) && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    const current = financialYears.find(fy => fy.isCurrent);
+                    if (current) setActiveFinancialYearId(current.id);
+                  }}
+                >
+                  Return to Current Year
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => openSettingsDestination('financial_years')}
+              >
+                Manage Years
+              </Button>
+            </div>
+          }
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <History className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              <strong>Historical Year View:</strong> Showing performance for{' '}
+              <strong>{activeFinancialYear.label}</strong> ({activeFinancialYear.startDate} to{' '}
+              {activeFinancialYear.endDate}).
+            </span>
+          </span>
+        </InlineAlert>
+      )}
+
+      {activeFinancialYearId === 'all' && financialYears.length > 0 && (
+        <div className="surface px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+            <Calendar className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />
+            Viewing cumulative multi-year metrics across all {financialYears.length} financial years.
+          </span>
+          {financialYears.find(fy => fy.isCurrent) && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                const current = financialYears.find(fy => fy.isCurrent);
+                if (current) setActiveFinancialYearId(current.id);
+              }}
+            >
+              Switch to {financialYears.find(fy => fy.isCurrent)?.code}
+            </Button>
+          )}
+        </div>
+      )}
+
+      {/* Load errors surface above the KPIs so zeros are never mistaken for data. */}
+      {overviewError && (
+        <InlineAlert
+          tone="error"
+          action={
+            <Button variant="secondary" size="sm" onClick={() => loadDashboard()} disabled={loading}>
+              Retry
+            </Button>
+          }
+        >
+          {overviewError} — the figures below are shown as zero rather than a partial total.
+        </InlineAlert>
+      )}
+
+      {alertsError && (
+        <InlineAlert
+          tone="warning"
+          action={
+            <Button variant="secondary" size="sm" onClick={() => loadDashboard()} disabled={loading}>
+              Retry
+            </Button>
+          }
+        >
+          {alertsError}
+        </InlineAlert>
+      )}
+
+      {(showExpenseAnomaly || showApAnomaly) && (
+        <InlineAlert
+          tone="warning"
+          action={
+            canReadReports ? (
+              <Button variant="secondary" size="sm" onClick={() => setCurrentView('reports')}>
+                Inspect P&amp;L
+              </Button>
+            ) : undefined
+          }
+        >
+          <strong>Figures need review:</strong>
+          {showExpenseAnomaly && (
+            <>
+              {' '}Operating expenses of {formatCurrency(totalExpenses, currency)}
+              {opexMultiple !== null && opexMultiple > 0
+                ? ` are ${Math.round(opexMultiple)}× revenue (${formatCurrency(totalIncome, currency)})`
+                : ' with no revenue recorded'}
+              {' '}— likely opening balances or miscoded journals. Check the largest expense accounts in the P&amp;L before relying on the net margin.
+            </>
+          )}
+          {showApAnomaly && (
+            <>
+              {' '}Open payables of {formatCurrency(totalAp, currency)} are {apMultiple !== null ? `${Math.round(apMultiple)}×` : 'many times'} revenue.
+            </>
+          )}
+        </InlineAlert>
+      )}
+
+      {/* Mobile (<600px) uses the compact dark-hero design; tablet/desktop
+          use the 2x2 KPI grid + trend chart hero below. */}
+      {isPhone ? (
+        mobileDashboard
+      ) : (
+      <>
+      {/* PrimeERP Signature Hero Row: 2x2 KPI Grid + Trend Chart */}
+      <div className="dashboard-grid dashboard-grid-hero">
+        <div className="grid grid-cols-1 min-[600px]:grid-cols-2 gap-3 min-[600px]:gap-4">
+          <StatCard
+            variant="glass"
+            label="Total Revenue"
+            tone="emerald"
+            icon={<TrendingUp className="w-4 h-4" />}
+            loading={loading && !overview}
+            value={
+              <span title={formatCurrency(totalIncome, currency)}>
+                {formatCurrency(totalIncome, currency, { decimals: 0 })}
+              </span>
+            }
+            onClick={canReadReports ? () => setCurrentView('reports') : undefined}
+            hint={
+              activeFinancialYear
+                ? `Posted revenue · ${activeFinancialYear.code}`
+                : activeFinancialYearId === 'all'
+                  ? 'Posted revenue · All Years'
+                  : 'Posted revenue · YTD'
+            }
+            footer={
+              <div className="kpi-meta-row">
+                <span>Gross Profit{totalIncome > 0 ? ` (${((grossProfit / totalIncome) * 100).toFixed(1)}% margin)` : ''}</span>
+                <span className="font-mono font-bold tabular-nums text-slate-800 dark:text-slate-100">
+                  {formatCurrency(grossProfit, currency)}
+                </span>
+              </div>
+            }
+          />
+
+          <StatCard
+            variant="glass"
+            label="Cost of Goods Sold"
+            tone="amber"
+            icon={<Receipt className="w-4 h-4" />}
+            loading={loading && !overview}
+            value={
+              <span title={formatCurrency(totalCogs, currency)}>
+                {formatCurrency(totalCogs, currency, { decimals: 0 })}
+              </span>
+            }
+            onClick={canReadReports ? () => setCurrentView('reports') : undefined}
+            hint="BOM & material cost"
+            footer={
+              <div className="kpi-meta-row">
+                <span>Operating Expenses</span>
+                <span className="font-mono font-bold tabular-nums text-slate-800 dark:text-slate-100">
+                  {formatCurrency(totalExpenses, currency)}
+                </span>
+              </div>
+            }
+          />
+
+          <StatCard
+            variant="glass"
+            label="Net Operating Income"
+            tone={netIncome >= 0 ? 'blue' : 'rose'}
+            icon={<Scale className="w-4 h-4" />}
+            loading={loading && !overview}
+            value={
+              <span title={formatCurrency(netIncome, currency)}>
+                {formatCurrency(netIncome, currency, { decimals: 0 })}
+              </span>
+            }
+            onClick={canReadReports ? () => setCurrentView('reports') : undefined}
+            trend={
+              marginMeaningful
+                ? {
+                    direction: netIncome > 0 ? 'up' : netIncome < 0 ? 'down' : 'neutral',
+                    value: `${netMargin.toFixed(1)}% margin`,
+                  }
+                : undefined
+            }
+            hint={marginMeaningful ? 'After COGS & OpEx' : 'After COGS & OpEx · margin n/m'}
+            footer={
+              <div className="kpi-meta-row">
+                <span>Total Outflows</span>
+                <span className="font-mono font-bold tabular-nums text-slate-800 dark:text-slate-100">
+                  {formatCurrency(totalCogs + totalExpenses, currency)}
+                </span>
+              </div>
+            }
+          />
+
+          <StatCard
+            variant="glass"
+            label="Liquid Business Funds"
+            tone="neutral"
+            icon={<Landmark className="w-4 h-4" />}
+            loading={loading && !overview}
+            value={
+              <span title={formatCurrency(totalCash, currency)}>
+                {formatCurrency(totalCash, currency, { decimals: 0 })}
+              </span>
+            }
+            onClick={() => setCurrentView('banking')}
+            hint={(() => {
+              const rows: any[] = overview?.cashAccounts || [];
+              const sumCat = (cat: string) =>
+                rows
+                  .filter(a => {
+                    const k = String(a.accountCategory || a.bankKind || a.detailType || '').toLowerCase();
+                    if (cat === 'cash') return k === 'cash';
+                    if (cat === 'mobile_money') return k === 'mobile_money';
+                    return k === 'bank' || k === 'clearing' || (!k && a.type === 'Bank');
+                  })
+                  .reduce((s, a) => s + Number(a.balance || 0), 0);
+              const cashVal = Number(kpis.totalCash ?? sumCat('cash'));
+              const bankVal = Number(kpis.totalBank ?? sumCat('bank'));
+              const momoVal = Number(kpis.totalMobileMoney ?? sumCat('mobile_money'));
+              return `Cash ${formatCompactMoney(cashVal, currency)} · Bank ${formatCompactMoney(bankVal, currency)} · MoMo ${formatCompactMoney(momoVal, currency)}`;
+            })()}
+            footer={
+              <div className="kpi-meta-row">
+                <span>Less: Card / Short-Term Debt</span>
+                <span className="font-mono font-bold tabular-nums text-slate-800 dark:text-slate-100">
+                  {formatCurrency(creditCardDebt, currency)}
+                </span>
+              </div>
+            }
+          />
+        </div>
+
+        {!isPhone && (
+          <SalesOverviewChart
+            title={
+              activeFinancialYear
+                ? `Revenue & Cost Trend (${activeFinancialYear.code})`
+                : 'Revenue & Cost Trend'
+            }
+            subtitle="GL revenue vs COGS + operating expenses"
+            reportLabel="Open P&L Report →"
+            currency={currency}
+            startDate={fyStartDate}
+            endDate={fyEndDate}
+            fixedTrends={overview ? glTrends : overviewError ? [] : undefined}
+            fixedLoading={!overview && !overviewError}
+            onOpenReport={() => setCurrentView('reports')}
+            className="h-full"
+          />
+        )}
+      </div>
+      </>
+      )}
+
+      {/* Printing pipeline strip (backend overview.pipeline) — desktop/tablet;
+          phones render the compact pipeline minis in mobileDashboard. */}
+      {pipeline && !isPhone && (
+        <section className="surface dashboard-panel" aria-label="Printing contract pipeline">
+          <div className="dashboard-panel-header">
+            <div className="flex items-center gap-2">
+              <Printer className="h-4 w-4 text-brand-600 dark:text-brand-400" aria-hidden="true" />
+              <h2 className="section-title">Printing Pipeline</h2>
+            </div>
+            <span className="dashboard-panel-meta font-mono">
+              {activeFinancialYear ? activeFinancialYear.code : 'Current period'}
+            </span>
+          </div>
+          <div className="dashboard-panel-body grid grid-cols-1 gap-3 min-[600px]:grid-cols-3">
+            <button
+              type="button"
+              onClick={() => setCurrentView('contracts')}
+              className="breakdown-tile text-left transition-shadow hover:shadow-card-hover"
+            >
+              <span className="breakdown-tile-label">
+                <FileText className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" aria-hidden="true" />
+                Open Quotes / Contracts
+              </span>
+              <span className="breakdown-tile-value">{pipeline.quoted}</span>
+              <span className="text-2xs text-slate-500 dark:text-slate-400">Draft, sent or accepted quotes</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCurrentView('production-schedule')}
+              className="breakdown-tile text-left transition-shadow hover:shadow-card-hover"
+            >
+              <span className="breakdown-tile-label">
+                <Factory className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" aria-hidden="true" />
+                In Production
+              </span>
+              <span className="breakdown-tile-value">{pipeline.inProduction}</span>
+              <span className="text-2xs text-slate-500 dark:text-slate-400">Work orders &amp; printing jobs in progress</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCurrentView('contracts')}
+              className="breakdown-tile text-left transition-shadow hover:shadow-card-hover"
+            >
+              <span className="breakdown-tile-label">
+                <FileCheck2 className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" aria-hidden="true" />
+                Delivered (Period)
+              </span>
+              <span className="breakdown-tile-value">{pipeline.delivered}</span>
+              <span className="text-2xs text-slate-500 dark:text-slate-400">Delivery notes delivered in period</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Alerts + Cost & Expense Mix Row */}
+      <div className="dashboard-grid dashboard-grid-alerts">
+        {alerts && alerts.alerts.length > 0 ? (
+          <section className="surface dashboard-panel" aria-label="Operational risk alerts">
+            <div className="dashboard-panel-header">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-amber-500" aria-hidden="true" />
+                <h2 className="section-title">Operational Alerts</h2>
+                <span className="dashboard-panel-meta font-mono tabular-nums">{alerts.alerts.length} active</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCurrentView('finance-controls')}
+                className="btn btn-ghost btn-sm text-brand-600 dark:text-brand-400"
+              >
+                Open alert center →
+              </button>
+            </div>
+            <div className="dashboard-panel-body alerts-list">
+              {alerts.alerts.slice(0, 6).map(a => {
+                const key = String(a.key || '').toLowerCase();
+                const target = key.includes('pay')
+                  ? 'bills'
+                  : key.includes('receiv') || key.includes('invoice')
+                  ? 'invoices'
+                  : key.includes('stock') || key.includes('inventory')
+                  ? 'inventory'
+                  : key.includes('bank') || key.includes('recon')
+                  ? 'reconciliation'
+                  : 'reports';
+                const critical = a.severity === 'critical';
+                const warning = a.severity === 'warning';
+                const dotClass = critical
+                  ? 'bg-rose-500 dark:bg-rose-400'
+                  : warning
+                  ? 'bg-amber-500 dark:bg-amber-400'
+                  : 'bg-brand-500 dark:bg-brand-400';
+                const hasAmount = a.amount !== undefined && Number(a.amount) > 0;
+                return (
+                  <button
+                    key={a.key}
+                    type="button"
+                    onClick={() => setCurrentView(target)}
+                    className="alert-row"
+                    title={a.detail ?? a.title}
+                  >
+                    <span className="alert-row-dot" aria-hidden="true">
+                      <span className={`h-2 w-2 rounded-full ${dotClass}`} />
+                    </span>
+                    <span className="alert-row-copy">
+                      <span className="alert-row-title">{a.title}</span>
+                      {a.detail && <span className="alert-row-detail">{a.detail}</span>}
+                    </span>
+                    <span className="alert-row-amount tabular-nums">
+                      {hasAmount ? (
+                        <span className="alert-row-value">{formatCurrency(Number(a.amount), currency)}</span>
+                      ) : typeof a.count === 'number' ? (
+                        <span className="alert-row-count">{a.count} item{a.count === 1 ? '' : 's'}</span>
+                      ) : null}
+                    </span>
+                    <ChevronRight className="h-4 w-4 shrink-0 text-slate-300 dark:text-slate-600" aria-hidden="true" />
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        ) : (
+          <section className="surface dashboard-panel" aria-label="Operational risk alerts">
+            <div className="dashboard-panel-header">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <h2 className="section-title">Operational Controls</h2>
+              </div>
+              <span className="dashboard-panel-meta">All clear</span>
+            </div>
+            <div className="dashboard-panel-body flex flex-1 items-center text-xs text-slate-600 dark:text-slate-300">
+              No operational alerts. Receivables, payables, stock and period controls are clear.
+            </div>
+          </section>
+        )}
+
+        {!isPhone && (
+          <section className="surface dashboard-panel">
+            <div className="dashboard-panel-header">
+              <div className="flex items-center gap-2">
+                <PieChart className="w-4 h-4 text-brand-600 dark:text-brand-400" aria-hidden="true" />
+                <h2 className="section-title">Cost &amp; Operating Expense Mix</h2>
+              </div>
+              <span className="dashboard-panel-meta font-mono">
+                {activeFinancialYear ? activeFinancialYear.code : activeFinancialYearId === 'all' ? 'ALL FY' : 'YTD GL'}
+              </span>
+            </div>
+
+            <div className="dashboard-panel-body flex flex-1 items-center">
+              <div className="w-full">
+                <ExpenseBreakdownDonut slices={expenseSlices} currency={currency} />
+              </div>
+            </div>
+          </section>
+        )}
+      </div>
+
+      {/* Two-Column Operational Ledger Split */}
+      <div className="grid grid-cols-1 min-[900px]:grid-cols-2 gap-4">
+        {!isPhone && (
+        <section className="surface dashboard-panel">
+          <div className="dashboard-panel-header">
+            <div className="flex items-center gap-2">
+              <FileText className="w-4 h-4 text-brand-600 dark:text-brand-400" aria-hidden="true" />
+              <h2 className="section-title">Receivables (A/R) vs Payables (A/P)</h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCurrentView('reports')}
+              className="btn btn-ghost btn-sm text-brand-600 dark:text-brand-400 whitespace-nowrap"
+            >
+              Full Aging Report →
+            </button>
+          </div>
+          <div className="dashboard-panel-body space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="breakdown-tile">
+                <span className="breakdown-tile-label">
+                  <span className="breakdown-dot bg-brand-600 dark:bg-brand-400" aria-hidden="true" />
+                  Open Receivables (A/R)
+                </span>
+                <span className="breakdown-tile-value text-brand-700 dark:text-brand-300">
+                  {formatCurrency(totalAr, currency)}
+                </span>
+                <div className="mt-1 kpi-progress-track" aria-hidden="true">
+                  <div
+                    className="kpi-progress-fill bg-brand-600 dark:bg-brand-400"
+                    style={{ width: `${Math.min(100, (totalAr / (totalAr + totalAp || 1)) * 100)}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="breakdown-tile">
+                <span className="breakdown-tile-label">
+                  <span className="breakdown-dot bg-amber-500 dark:bg-amber-400" aria-hidden="true" />
+                  Open Payables (A/P)
+                </span>
+                <span className="breakdown-tile-value text-amber-700 dark:text-amber-300">
+                  {formatCurrency(totalAp, currency)}
+                </span>
+                <div className="mt-1 kpi-progress-track" aria-hidden="true">
+                  <div
+                    className="kpi-progress-fill bg-amber-500 dark:bg-amber-400"
+                    style={{ width: `${Math.min(100, (totalAp / (totalAr + totalAp || 1)) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="breakdown-tile flex-row items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <span>Net AR − AP Working Capital Delta</span>
+              </div>
+              <span className="font-mono text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                {formatCurrency(totalAr - totalAp, currency, { showSign: true })}
+              </span>
+            </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div>
+              <div className="text-xs font-semibold text-slate-600 dark:text-slate-400 mb-2">Top Debtors (AR)</div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                {topDebtors.length === 0 ? (
+                  <div className="text-slate-600 dark:text-slate-400 py-2">No open receivables</div>
+                ) : (
+                  topDebtors.map(c => (
+                    <div key={c.customerId} className="py-1.5 flex items-center justify-between gap-2">
+                      <span className="truncate font-medium text-slate-800 dark:text-slate-200">{c.name}</span>
+                      <span className="font-mono font-bold text-brand-700 dark:text-brand-400 tabular-nums shrink-0">
+                        {formatCurrency(c.balance, currency)}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-xs font-semibold text-slate-600 dark:text-slate-400 mb-2">Top Creditors (AP)</div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                {topCreditors.length === 0 ? (
+                  <div className="text-slate-600 dark:text-slate-400 py-2">No open payables</div>
+                ) : (
+                  topCreditors.map(v => (
+                    <div key={v.vendorId} className="py-1.5 flex items-center justify-between gap-2">
+                      <span className="truncate font-medium text-slate-800 dark:text-slate-200">{v.name}</span>
+                      <span className="font-mono font-bold text-rose-700 dark:text-rose-400 tabular-nums shrink-0">
+                        {formatCurrency(v.balance, currency)}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+          </div>
+        </section>
+        )}
+
+        {/* Right Column: Recent Bank Register Feed */}
+        <section className="surface dashboard-panel flex flex-col justify-between">
+          <div>
+            <div className="dashboard-panel-header">
+              <h2 className="section-title flex items-center gap-2">
+                <Landmark className="w-4 h-4 text-brand-600 dark:text-brand-400" />
+                <span>Recent Check Register &amp; Bank Feed</span>
+              </h2>
+              <button
+                type="button"
+                onClick={() => setCurrentView('banking')}
+                className="btn btn-ghost btn-sm text-brand-600 dark:text-brand-400 whitespace-nowrap"
+              >
+                Open Register →
+              </button>
+            </div>
+
+            <div className="dashboard-panel-body divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+              {recentBankTxns.length === 0 ? (
+                <EmptyState
+                  title="No posted bank transactions yet"
+                  description="Record checks, deposits, or payments in Banking to see activity here."
+                  icon={<Landmark className="w-5 h-5" strokeWidth={1.75} />}
+                />
+              ) : (
+                recentBankTxns.map(tx => (
+                  <div key={tx.id} className="py-2.5 first:pt-0 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 ${
+                          tx.amount > 0
+                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400'
+                            : 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-400'
+                        }`}
+                        aria-hidden="true"
+                      >
+                        {tx.amount > 0 ? <ArrowDownRight className="w-4 h-4" strokeWidth={1.75} /> : <ArrowUpRight className="w-4 h-4" strokeWidth={1.75} />}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800 dark:text-slate-200 truncate">{tx.payee}</div>
+                        <div className="text-2xs text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
+                          <span className="font-mono tabular-nums">{tx.date}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono truncate">{tx.refNumber || tx.type}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="text-right shrink-0">
+                      <div
+                        className={`font-mono font-bold tabular-nums ${
+                          tx.amount > 0
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {formatCurrency(tx.amount, currency, { showSign: true })}
+                      </div>
+                      <div className="text-2xs text-slate-600 dark:text-slate-400 font-mono">
+                        {tx.cleared ? 'Cleared ✓' : 'Uncleared'}
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="px-4 py-3.5 min-[600px]:px-5 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/60 dark:bg-white/[0.02]">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-800 dark:text-slate-200">Financial Accounts Summary (Cash, Bank &amp; Mobile Money)</div>
+              <div className="text-2xs text-slate-600 dark:text-slate-400 truncate font-mono tabular-nums">
+                {(() => {
+                  const rows: any[] = overview?.cashAccounts || [];
+                  const cashCnt = rows.filter(a => (a.accountCategory || a.bankKind || a.detailType) === 'cash').length;
+                  const momoCnt = rows.filter(a => (a.accountCategory || a.bankKind || a.detailType) === 'mobile_money').length;
+                  const bankCnt = rows.filter(a => {
+                    const k = a.accountCategory || a.bankKind || a.detailType;
+                    return (k === 'bank' || k === 'clearing' || (!k && a.type === 'Bank'));
+                  }).length;
+                  return `${cashCnt} Cash · ${bankCnt} Bank · ${momoCnt} Mobile Money account(s)`;
+                })()}
+              </div>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setCurrentView('reconciliation')}
+            >
+              Reconcile Accounts
+            </Button>
+          </div>
+        </section>
+      </div>
+    </PageShell>
+  );
+};
+
+
